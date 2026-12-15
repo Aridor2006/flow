@@ -3148,6 +3148,11 @@ const cmds = struct {
     }
     pub const find_meta: Meta = .{ .description = "Find" };
 
+    pub fn select_regex(self: *Self, ctx: Ctx) Result {
+        return enter_mini_mode(self, @import("mode/mini/find.zig").SelectRegex, ctx);
+    }
+    pub const select_regex_meta: Meta = .{ .description = "Select all regex matches" };
+
     pub fn find_in_files(self: *Self, ctx: Ctx) Result {
         return enter_mini_mode(self, @import("mode/mini/find_in_files.zig"), ctx);
     }

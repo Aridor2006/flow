@@ -21,6 +21,8 @@ const Self = @This();
 
 const Commands = command.Collection(cmds);
 
+const Operation = enum { find, select_regex };
+
 allocator: Allocator,
 mini_editor: *tui.MiniEditor,
 find_mode: Mode,
@@ -28,10 +30,22 @@ last_input: ArrayList(u8),
 start_view: ed.View,
 start_cursor: ed.Cursor,
 editor: *ed.Editor,
+operation: Operation = .find,
+scopes: ?[]ed.Selection = null,
 history_pos: ?usize = null,
 commands: Commands = undefined,
 
+pub const SelectRegex = struct {
+    pub fn create(allocator: Allocator, ctx: command.Context) !struct { tui.Mode, tui.MiniMode } {
+        return create_impl(allocator, ctx, .select_regex);
+    }
+};
+
 pub fn create(allocator: Allocator, ctx: command.Context) !struct { tui.Mode, tui.MiniMode } {
+    return create_impl(allocator, ctx, .find);
+}
+
+fn create_impl(allocator: Allocator, ctx: command.Context, operation: Operation) !struct { tui.Mode, tui.MiniMode } {
     const editor = tui.get_active_editor() orelse return error.NotFound;
     const self = try allocator.create(Self);
     errdefer allocator.destroy(self);
@@ -40,14 +54,29 @@ pub fn create(allocator: Allocator, ctx: command.Context) !struct { tui.Mode, tu
     self.* = .{
         .allocator = allocator,
         .mini_editor = mini_editor,
-        .find_mode = editor.find_mode orelse default_find_mode(),
+        .find_mode = if (operation == .select_regex) .regex else editor.find_mode orelse default_find_mode(),
         .last_input = .empty,
         .start_view = editor.view,
         .start_cursor = editor.get_primary().cursor,
         .editor = editor,
+        .operation = operation,
     };
     try self.commands.init(self);
     errdefer self.commands.deinit();
+    if (operation == .select_regex) {
+        var scopes: std.ArrayList(ed.Selection) = .empty;
+        errdefer scopes.deinit(allocator);
+        for (editor.cursels.items) |*cursel_| if (cursel_.*) |*cursel|
+            if (cursel.selection) |sel_| {
+                var sel = sel_;
+                sel.normalize();
+                if (!sel.empty()) try scopes.append(allocator, sel);
+            };
+        if (scopes.items.len > 0) {
+            self.scopes = try scopes.toOwnedSlice(allocator);
+            errdefer allocator.free(self.scopes.?);
+        } else scopes.deinit(allocator);
+    }
     var query: []const u8 = undefined;
     if (ctx.args.match(.{ cbor.extract(&self.find_mode), cbor.extract(&query) }) catch false) {
         editor.find_mode = self.find_mode;
@@ -56,7 +85,7 @@ pub fn create(allocator: Allocator, ctx: command.Context) !struct { tui.Mode, tu
         if (ctx.args.match(.{cbor.extract(&self.find_mode)}) catch false) {
             editor.find_mode = self.find_mode;
         }
-        switch (tui.config().initial_find_query) {
+        if (operation == .find) switch (tui.config().initial_find_query) {
             .empty => {},
             .selection => try self.set_from_current_selection(editor),
             .last_query => self.find_history_prev(),
@@ -64,20 +93,22 @@ pub fn create(allocator: Allocator, ctx: command.Context) !struct { tui.Mode, tu
                 try self.set_from_current_selection(editor);
                 if (self.mini_editor.bytes().len == 0) self.find_history_prev();
             },
-        }
+        };
         self.mini_editor.buffer.select_all();
     }
     var mode = try keybind.mode("mini/find", allocator, .{
         .insert_command = "mini_mode_insert_bytes",
     });
     mode.event_handler = EventHandler.to_owned(self);
-    return .{ mode, .{ .name = find_mode_name(self.find_mode), .mini_editor = self.mini_editor } };
+    const mode_name = if (operation == .select_regex) "󰑑 select regex" else find_mode_name(self.find_mode);
+    return .{ mode, .{ .name = mode_name, .mini_editor = self.mini_editor } };
 }
 
 pub fn deinit(self: *Self) void {
     self.commands.deinit();
     self.mini_editor.destroy();
     self.last_input.deinit(self.allocator);
+    if (self.scopes) |scopes| self.allocator.free(scopes);
     self.allocator.destroy(self);
 }
 
@@ -120,11 +151,16 @@ fn flush_input(self: *Self, now: Timestamp) !void {
             return;
         self.last_input.clearRetainingCapacity();
         try self.last_input.appendSlice(self.allocator, pattern);
-        self.editor.find_operation = .goto_next_match;
-        const primary = self.editor.get_primary();
-        primary.selection = null;
-        primary.cursor = self.start_cursor;
-        try self.editor.find_in_buffer(pattern, .find, self.find_mode, .empty());
+        if (self.operation == .select_regex) {
+            self.editor.find_operation = null;
+            try self.editor.find_in_buffer_scoped(pattern, .find, self.find_mode, self.scopes, .empty());
+        } else {
+            self.editor.find_operation = .goto_next_match;
+            const primary = self.editor.get_primary();
+            primary.selection = null;
+            primary.cursor = self.start_cursor;
+            try self.editor.find_in_buffer(pattern, .find, self.find_mode, .empty());
+        }
     } else {
         self.reset(now);
     }
@@ -136,6 +172,11 @@ fn cmd(self: *Self, name_: []const u8, ctx: command.Context) tp.result {
 }
 
 fn reset(self: *Self, now: Timestamp) void {
+    if (self.operation == .select_regex) {
+        self.editor.clear_matches();
+        self.editor.clamp(now);
+        return;
+    }
     self.editor.get_primary().selection = null;
     self.editor.get_primary().cursor = self.start_cursor;
     self.editor.scroll_to(self.start_view.row, now);
@@ -218,7 +259,14 @@ const cmds = struct {
     pub const mini_mode_cancel_meta: Meta = .{ .description = "Cancel input" };
 
     pub fn mini_mode_select(self: *Self, ctx: Ctx) Result {
-        self.editor.push_find_history(self.mini_editor.bytes());
+        const pattern = self.mini_editor.bytes();
+        self.editor.push_find_history(pattern);
+        if (self.operation == .select_regex) {
+            self.flush_input(ctx.now) catch {};
+            if (pattern.len > 0) self.editor.select_all_matches(ctx) catch {};
+            try command.executeName("exit_mini_mode", ctx);
+            return;
+        }
         self.cmd("exit_mini_mode", ctx) catch {};
     }
     pub const mini_mode_select_meta: Meta = .{ .description = "Select" };

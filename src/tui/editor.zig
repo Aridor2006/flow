@@ -5668,6 +5668,47 @@ pub const Editor = struct {
     }
     pub const add_cursor_all_matches_meta: Meta = .{ .description = "Add cursors to all highlighted matches" };
 
+    pub fn select_all_matches(self: *Self, ctx: Context) Result {
+        if (self.matches.items.len == 0) return;
+        const original_cursor = self.get_primary().cursor;
+        var primary_idx: ?usize = null;
+        var next_idx: ?usize = null;
+        var prev_idx: ?usize = null;
+        for (self.matches.items, 0..) |*match_, i| if (match_.*) |*match| {
+            const sel = match.to_selection();
+            if (original_cursor.within(sel) or original_cursor.eql(sel.end)) {
+                primary_idx = i;
+                break;
+            } else if (match.begin.right_of(original_cursor)) {
+                if (next_idx == null) next_idx = i;
+            } else prev_idx = i;
+        };
+        const primary_i = primary_idx orelse next_idx orelse prev_idx orelse 0;
+        var count: usize = 0;
+        for (self.matches.items) |match_| if (match_ != null) {
+            count += 1;
+        };
+        if (count == 0) return;
+        try self.send_editor_jump_source();
+        try self.cursels.ensureTotalCapacity(self.allocator, count);
+        self.cancel_all_selections();
+        self.cursels.clearRetainingCapacity();
+        const n = self.matches.items.len;
+        var offset: usize = 1;
+        while (offset <= n) : (offset += 1) {
+            const i = (primary_i + offset) % n;
+            if (self.matches.items[i]) |*match| {
+                const sel = match.to_selection();
+                const cursel = self.cursels.addOneAssumeCapacity();
+                cursel.* = .{ .cursor = sel.end, .selection = sel };
+                match.has_selection = true;
+            }
+        }
+        self.clamp(ctx.now);
+        try self.send_editor_jump_destination();
+    }
+    pub const select_all_matches_meta: Meta = .{ .description = "Select all highlighted matches" };
+
     fn add_cursors_to_cursel_line_ends(self: *Self, root: Buffer.Root, cursel: *CurSel) !void {
         const sel = cursel.enable_selection(root, self.metrics);
         sel.normalize();
@@ -8064,17 +8105,39 @@ pub const Editor = struct {
     }
 
     pub fn find_in_buffer(self: *Self, query: []const u8, match_type: Match.Type, find_mode: Buffer.FindMode, ctx: Context) !void {
-        self.set_last_find_query(query, match_type, find_mode);
-        self.match_type = match_type;
-        return self.find_in_buffer_sync(query, find_mode, ctx);
+        return self.find_in_buffer_scoped(query, match_type, find_mode, null, ctx);
     }
 
-    fn find_in_buffer_sync(self: *Self, query: []const u8, mode: Buffer.FindMode, ctx: Context) !void {
+    pub fn find_in_buffer_scoped(self: *Self, query: []const u8, match_type: Match.Type, find_mode: Buffer.FindMode, scopes: ?[]const Selection, ctx: Context) !void {
+        self.set_last_find_query(query, match_type, find_mode);
+        self.match_type = match_type;
+        return self.find_in_buffer_sync(query, find_mode, scopes, ctx);
+    }
+
+    fn find_in_buffer_sync(self: *Self, query: []const u8, mode: Buffer.FindMode, scopes: ?[]const Selection, ctx: Context) !void {
         const FindCtx = struct {
             matches: usize = 0,
             self: *Self,
+            scopes: ?[]const Selection,
             fn cb(find_ctx_: *anyopaque, begin_row: usize, begin_col: usize, end_row: usize, end_col: usize) error{Stop}!void {
                 const find_ctx = @as(*@This(), @ptrCast(@alignCast(find_ctx_)));
+                if (find_ctx.scopes) |scope_list| {
+                    const root = find_ctx.self.buf_root() catch return error.Stop;
+                    const begin: Cursor = .{ .row = begin_row - 1, .col = begin_col };
+                    const end: Cursor = .{ .row = end_row - 1, .col = end_col };
+                    const match: Match = .{
+                        .begin = begin.from_pos(root, find_ctx.self.metrics),
+                        .end = end.from_pos(root, find_ctx.self.metrics),
+                    };
+                    var in_scope = false;
+                    for (scope_list) |sel| {
+                        if (!sel.begin.right_of(match.begin) and !match.end.right_of(sel.end)) {
+                            in_scope = true;
+                            break;
+                        }
+                    }
+                    if (!in_scope) return;
+                }
                 find_ctx.matches += 1;
                 find_ctx.self.add_match_internal(begin_row, begin_col, end_row, end_col);
                 if (find_ctx.matches >= max_matches)
@@ -8083,7 +8146,7 @@ pub const Editor = struct {
         };
         const buf = self.buffer orelse return error.Stop;
         defer self.add_match_done(ctx);
-        var find_ctx: FindCtx = .{ .self = self };
+        var find_ctx: FindCtx = .{ .self = self, .scopes = scopes };
         self.init_matches_update();
         try buf.find_all_ranges(query, &find_ctx, FindCtx.cb, mode, self.allocator);
     }
